@@ -41,6 +41,23 @@ enum AudioDevices {
         }
     }
 
+    /// Le format vu par l'appli est-il bien du float 32 bits (cas de quasiment toutes les cartes) ?
+    static func isFloat(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: scope,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return true }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &streams) == noErr, let first = streams.first else { return true }
+        var fmt = AudioStreamBasicDescription()
+        var fsize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var faddr = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat,
+                                               mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(first, &faddr, 0, nil, &fsize, &fmt) == noErr else { return true }
+        return fmt.mFormatID == kAudioFormatLinearPCM && (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0 && fmt.mBitsPerChannel == 32
+    }
+
     private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
         var addr = AudioObjectPropertyAddress(
             mSelector: selector,
@@ -55,7 +72,7 @@ enum AudioDevices {
         return cf as String
     }
 
-    private static func channels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
+    static func channels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> Int {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: scope,

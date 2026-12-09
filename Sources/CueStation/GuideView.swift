@@ -12,8 +12,8 @@ struct GuideView: View {
                 }
                 GuideSection("En arrivant sur site") {
                     Step(1, "Réglages > Sorties MIDI : vérifie que chaque sortie pointe au bon endroit, puis « Tester ».")
-                    Step(2, "Diffusion : choisis la CQ12T, « Démarrer la diffusion », puis « Lancer les boucles ».")
-                    Step(3, "Réglages > Buzzer : « Démarrer l'écoute », mesure repos puis appui, choisis le cue à lancer.")
+                    Step(2, "Diffusion : choisis la CQ12T, « Démarrer l'audio », puis « Lancer les boucles ».")
+                    Step(3, "Réglages > Buzzer : choisis les canaux, « Démarrer l'écoute », mesure repos puis appui, choisis le cue à lancer.")
                     Step(4, "Cues : un GO à la main sur chaque cue pour vérifier.")
                     Step(5, "En cas de problème : PANIC (coupe les sons des cues, All Notes Off, désarme le buzzer, lance le cue PANIC). Les boucles continuent ; « Tout couper » dans Diffusion.")
                 }

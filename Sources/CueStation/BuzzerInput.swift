@@ -1,109 +1,126 @@
 import AVFoundation
-import AudioToolbox
-import CoreAudio
 import Foundation
 
-/// Entrée buzzer : un signal part de la carte son, revient par le contact du buzzer,
-/// et chaque appui lance le cue choisi (Réglages > Buzzer).
+/// Réglages du buzzer, enregistrés sur le Mac et copiés dans les shows exportés.
+struct BuzzerSettings: Codable, Equatable {
+    var outChannel = 3
+    var inChannel = 1
+    var toneHz = 300.0
+    var toneDb = -3.0
+    var toneOn = true
+    var threshold = -30.0
+    var hysteresis = 6.0
+    var holdMs = 40.0
+    var lockSeconds = 60.0
+    var invert = false
+
+    init() {}
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let def = BuzzerSettings()
+        outChannel = c.value(.outChannel, def.outChannel)
+        inChannel = c.value(.inChannel, def.inChannel)
+        toneHz = c.value(.toneHz, def.toneHz)
+        toneDb = c.value(.toneDb, def.toneDb)
+        toneOn = c.value(.toneOn, def.toneOn)
+        threshold = c.value(.threshold, def.threshold)
+        hysteresis = c.value(.hysteresis, def.hysteresis)
+        holdMs = c.value(.holdMs, def.holdMs)
+        lockSeconds = c.value(.lockSeconds, def.lockSeconds)
+        invert = c.value(.invert, def.invert)
+    }
+}
+
+struct CalStats: Equatable {
+    let min: Double, max: Double, avg: Double
+}
+
+/// Buzzer : un signal part de la carte (canal de sortie), revient par le contact du buzzer
+/// (canal d'entrée) et chaque appui lance le cue choisi. Le signal et la détection tournent
+/// dans le moteur audio de la diffusion (même carte, même cycle) : voir BuzzerDSP.
 final class BuzzerInput: ObservableObject {
     // MARK: état affiché
-    @Published var devices: [AudioDevice] = []
-    @Published var running = false
+    @Published var running = false          // écoute demandée
     @Published var armed = true
     @Published var locked = false
-    @Published var lockRemaining: Double = 0
-    @Published var level: Double = -120
+    @Published var lockEnd: Date? = nil
     @Published var calibrating: String? = nil
-    @Published var idleMax: Double? = nil
-    @Published var pressAvg: Double? = nil
+    @Published var idle: CalStats? = nil
+    @Published var press: CalStats? = nil
     @Published var lastTrigger: Date? = nil
 
-    // MARK: réglages (sauvegardés)
-    @Published var outUID: String = "" { didSet { save(); if running && oldValue != outUID { start() } } }
-    @Published var outChannel: Int = 3 { didSet { save(); rtOutCh = outChannel - 1 } }
-    @Published var inUID: String = "" { didSet { save(); if running && oldValue != inUID { start() } } }
-    @Published var inChannel: Int = 1 { didSet { save(); rtInCh = inChannel - 1 } }
-    @Published var toneHz: Double = 300 { didSet { save(); rtToneHz = toneHz } }
-    @Published var toneDb: Double = -3 { didSet { save(); rtToneAmp = pow(10, min(0, toneDb) / 20) } }
-    @Published var toneOn: Bool = true { didSet { save(); rtToneOn = toneOn } }
-    @Published var threshold: Double = -30 { didSet { save(); rtThreshold = threshold } }
-    @Published var hysteresis: Double = 6 { didSet { save(); rtHyst = hysteresis } }
-    @Published var holdMs: Double = 40 { didSet { save(); rtHold = holdMs / 1000 } }
-    @Published var lockSeconds: Double = 60 { didSet { save() } }
-    @Published var invert: Bool = false { didSet { save(); rtInvert = invert } }
+    // MARK: réglages (sauvegardés sur ce Mac)
+    @Published var outChannel: Int = 3 { didSet { changed() } }
+    @Published var inChannel: Int = 1 { didSet { changed() } }
+    @Published var toneHz: Double = 300 { didSet { changed() } }
+    @Published var toneDb: Double = -3 { didSet { changed() } }
+    @Published var toneOn: Bool = true { didSet { changed() } }
+    @Published var threshold: Double = -30 { didSet { changed() } }
+    @Published var hysteresis: Double = 6 { didSet { changed() } }
+    @Published var holdMs: Double = 40 { didSet { changed() } }
+    @Published var lockSeconds: Double = 60 { didSet { changed() } }
+    @Published var invert: Bool = false { didSet { changed() } }
 
-    // MARK: copies lues par les threads audio
-    private var rtOutCh = 2
-    private var rtInCh = 0
-    private var rtToneHz = 300.0
-    private var rtToneAmp = 0.708
-    private var rtToneOn = true
-    private var rtThreshold = -30.0
-    private var rtHyst = 6.0
-    private var rtHold = 0.04
-    private var rtInvert = false
-    private var rtArmed = true      // armé et pas verrouillé
-    private var phase = 0.0
-    private var outSampleRate = 48000.0
-    private var aboveSince: Double? = nil
-    private var latched = false
-
-    private var outEngine: AVAudioEngine?
-    private var inEngine: AVAudioEngine?
     private var lockTimer: Timer?
-    private var calibValues: [Double] = []
-    private var activity: NSObjectProtocol?
-    /// Le show : cue lancé par le buzzer, journal commun.
-    weak var show: ShowController? {
-        didSet { for l in early.reversed() { show?.addLog(l) }; early = [] }
-    }
-    private var early: [String] = []
     private var loading = true
+    private var early: [String] = []
+
+    /// Le show : moteur audio, cue lancé par le buzzer, journal commun.
+    weak var show: ShowController? {
+        didSet {
+            for l in early.reversed() { show?.addLog(l) }
+            early = []
+            show?.buzzer = self
+            dsp?.onFire = { [weak self] in self?.trigger(source: "buzzer") }
+            push()
+        }
+    }
+
+    private var dsp: BuzzerDSP? { show?.sound.buzzer }
 
     init() {
         load()
         loading = false
-        refreshDevices()
         if !MIDIOut.shared.ready { addLog("Erreur : impossible de créer le port MIDI virtuel") }
-        watchDeviceChanges()
-    }
-
-    /// Met à jour la liste dès qu'une carte son est branchée ou débranchée.
-    private func watchDeviceChanges() {
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
-            guard let self = self else { return }
-            let before = Set(self.devices.map { $0.uid })
-            self.refreshDevices()
-            let after = self.devices
-            for d in after where !before.contains(d.uid) { self.addLog("Branché : \(d.name)") }
-            let afterUIDs = Set(after.map { $0.uid })
-            if self.running && (!afterUIDs.contains(self.outUID) || !afterUIDs.contains(self.inUID)) {
-                self.addLog("ATTENTION : la carte son utilisée a été débranchée")
-            }
-        }
     }
 
     // MARK: réglages
-    private let defaults = UserDefaults.standard
-    private func save() {
+    var settings: BuzzerSettings {
+        var b = BuzzerSettings()
+        b.outChannel = outChannel; b.inChannel = inChannel
+        b.toneHz = toneHz; b.toneDb = toneDb; b.toneOn = toneOn
+        b.threshold = threshold; b.hysteresis = hysteresis; b.holdMs = holdMs
+        b.lockSeconds = lockSeconds; b.invert = invert
+        return b
+    }
+
+    /// Reprend les réglages d'un show ouvert (venant d'un autre Mac par exemple).
+    func apply(_ b: BuzzerSettings) {
+        loading = true
+        outChannel = b.outChannel; inChannel = b.inChannel
+        toneHz = b.toneHz; toneDb = b.toneDb; toneOn = b.toneOn
+        threshold = b.threshold; hysteresis = b.hysteresis; holdMs = b.holdMs
+        lockSeconds = b.lockSeconds; invert = b.invert
+        loading = false
+        changed()
+        addLog(String(format: "Réglages repris du show : sortie %d, entrée %d, seuil %.0f dB%@", outChannel, inChannel, threshold, invert ? ", inversé" : ""))
+    }
+
+    private func changed() {
         guard !loading else { return }
+        push()
         let d: [String: Any] = [
-            "outUID": outUID, "outChannel": outChannel, "inUID": inUID, "inChannel": inChannel,
+            "outChannel": outChannel, "inChannel": inChannel,
             "toneHz": toneHz, "toneDb": toneDb, "toneOn": toneOn, "threshold": threshold,
             "hysteresis": hysteresis, "holdMs": holdMs, "lockSeconds": lockSeconds, "invert": invert,
         ]
-        defaults.set(d, forKey: "settings.v1")
+        UserDefaults.standard.set(d, forKey: "settings.v1")
     }
 
     private func load() {
-        let d = defaults.dictionary(forKey: "settings.v1") ?? [:]
-        outUID = d["outUID"] as? String ?? ""
+        let d = UserDefaults.standard.dictionary(forKey: "settings.v1") ?? [:]
         outChannel = d["outChannel"] as? Int ?? 3
-        inUID = d["inUID"] as? String ?? ""
         inChannel = d["inChannel"] as? Int ?? 1
         toneHz = d["toneHz"] as? Double ?? 300
         toneDb = d["toneDb"] as? Double ?? -3
@@ -115,210 +132,60 @@ final class BuzzerInput: ObservableObject {
         invert = d["invert"] as? Bool ?? false
     }
 
+    /// Envoie les réglages au moteur audio.
+    private func push() {
+        guard let d = dsp else { return }
+        d.outCh = outChannel - 1
+        d.inCh = inChannel - 1
+        d.toneHz = toneHz
+        d.toneAmp = Float(pow(10, min(0, toneDb) / 20))
+        d.toneOn = toneOn
+        d.threshold = threshold
+        d.hysteresis = hysteresis
+        d.holdSeconds = holdMs / 1000
+        d.invert = invert
+        d.armed = armed && !locked
+    }
+
     // MARK: journal
     func addLog(_ text: String) {
         if let sh = show { sh.addLog("Buzzer : " + text) } else { early.insert("Buzzer : " + text, at: 0) }
     }
 
-    // MARK: périphériques
-    func refreshDevices() {
-        devices = AudioDevices.all()
-        addLog("Cartes son vues : " + devices.map { "\($0.name) (\($0.inputChannels) ent./\($0.outputChannels) sort.)" }.joined(separator: ", "))
-        if outUID.isEmpty, let d = devices.first(where: { $0.outputChannels > 2 }) ?? devices.first(where: { $0.outputChannels > 0 }) { outUID = d.uid }
-        if inUID.isEmpty, let d = devices.first(where: { $0.uid == outUID && $0.inputChannels > 0 }) ?? devices.first(where: { $0.inputChannels > 0 }) { inUID = d.uid }
-    }
-
-    var outDevice: AudioDevice? { devices.first { $0.uid == outUID } }
-    var inDevice: AudioDevice? { devices.first { $0.uid == inUID } }
+    /// L'écoute tourne vraiment (demandée et audio démarré).
+    var listening: Bool { running && (show?.sound.running ?? false) }
 
     // MARK: démarrage / arrêt
     func start() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                DispatchQueue.main.async {
-                    if granted { self.start() } else { self.addLog("Accès micro refusé : Réglages Système > Confidentialité et sécurité > Micro > Cue Station") }
-                }
-            }
-            return
-        case .denied, .restricted:
+        guard let sh = show, let d = dsp else { return }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .denied {
             addLog("Accès micro refusé : Réglages Système > Confidentialité et sécurité > Micro > Cue Station")
-            return
-        default: break
         }
-        stopAudio()
-        refreshDevices()
-        guard let out = outDevice else { addLog("Choisis une sortie de carte son"); return }
-        guard let inp = inDevice else { addLog("Choisis une entrée de carte son"); return }
-        do {
-            try startOutput(out)
-            try startInput(inp)
-            running = true
-            if activity == nil {
-                activity = ProcessInfo.processInfo.beginActivity(
-                    options: [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
-                    reason: "Cue Station : buzzer en écoute")
-            }
-            addLog("Démarré : sortie \(out.name) canal \(outChannel), entrée \(inp.name) canal \(inChannel)")
-        } catch {
-            stopAudio()
-            addLog("Erreur audio : \(error.localizedDescription)")
+        push()
+        d.resetDetection()
+        d.enabled = true
+        running = true
+        if !sh.sound.running { sh.start() }
+        let outs = sh.channelCount, ins = sh.inputCount
+        if outChannel > outs { addLog("ATTENTION : la carte n'a que \(outs) sorties") }
+        if inChannel > ins { addLog("ATTENTION : la carte n'a que \(ins) entrées") }
+        addLog("Écoute : signal sur la sortie \(outChannel), retour sur l'entrée \(inChannel) (\(sh.sound.deviceName.isEmpty ? "carte de la Diffusion" : sh.sound.deviceName))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self, self.listening, let d = self.dsp else { return }
+            if !d.inputSeen { self.addLog("ATTENTION : rien ne revient de l'entrée \(self.inChannel) (accès micro ? carte ?)") }
         }
     }
 
     func stop() {
-        stopAudio()
-        endLock(rearm: false)
-        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
-        addLog("Arrêté")
-    }
-
-    private func stopAudio() {
-        inEngine?.inputNode.removeTap(onBus: 0)
-        inEngine?.stop()
-        outEngine?.stop()
-        inEngine = nil
-        outEngine = nil
+        dsp?.enabled = false
         running = false
-        level = -120
-    }
-
-    private struct AudioError: LocalizedError {
-        let errorDescription: String?
-        init(_ s: String) { errorDescription = s }
-    }
-
-    private func setDevice(_ node: AVAudioIONode, _ id: AudioDeviceID) throws {
-        guard let au = node.audioUnit else { throw AudioError("unité audio introuvable") }
-        var dev = id
-        let st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                      &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
-        if st != noErr { throw AudioError("impossible de sélectionner le périphérique (code \(st))") }
-    }
-
-    private func makeFormat(sampleRate: Double, channels: AVAudioChannelCount) -> AVAudioFormat? {
-        if channels <= 2 {
-            return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: channels, interleaved: false)
-        }
-        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)) else { return nil }
-        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, interleaved: false, channelLayout: layout)
-    }
-
-    private func startOutput(_ device: AudioDevice) throws {
-        let engine = AVAudioEngine()
-        let output = engine.outputNode
-        try setDevice(output, device.id)
-        let hw = output.outputFormat(forBus: 0)
-        guard hw.sampleRate > 0, hw.channelCount > 0 else { throw AudioError("sortie \(device.name) indisponible") }
-        guard let fmt = makeFormat(sampleRate: hw.sampleRate, channels: hw.channelCount) else { throw AudioError("format de sortie non géré") }
-        outSampleRate = hw.sampleRate
-        if outChannel > Int(hw.channelCount) { outChannel = Int(hw.channelCount) }
-        let source = AVAudioSourceNode(format: fmt) { [unowned self] _, _, frameCount, bufferList -> OSStatus in
-            self.render(frameCount: Int(frameCount), bufferList: bufferList)
-            return noErr
-        }
-        engine.attach(source)
-        engine.connect(source, to: output, format: fmt)
-        engine.prepare()
-        try engine.start()
-        outEngine = engine
-    }
-
-    private func render(frameCount: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
-        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        for b in buffers {
-            if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
-        }
-        let inc = 2 * Double.pi * rtToneHz / outSampleRate
-        let ch = rtOutCh
-        guard rtToneOn, ch >= 0, ch < buffers.count, let p = buffers[ch].mData else {
-            phase = 0
-            return
-        }
-        let samples = p.assumingMemoryBound(to: Float.self)
-        let amp = rtToneAmp
-        var ph = phase
-        for i in 0..<frameCount {
-            samples[i] = Float(amp * sin(ph))
-            ph += inc
-            if ph > 2 * Double.pi { ph -= 2 * Double.pi }
-        }
-        phase = ph
-    }
-
-    private func startInput(_ device: AudioDevice) throws {
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        try setDevice(input, device.id)
-        let fmt = input.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw AudioError("entrée \(device.name) indisponible") }
-        if inChannel > Int(fmt.channelCount) { inChannel = Int(fmt.channelCount) }
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
-            self?.process(buffer)
-        }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            // Certains Mac refusent un moteur sans sortie : on ajoute un mixeur muet.
-            engine.mainMixerNode.outputVolume = 0
-            engine.connect(input, to: engine.mainMixerNode, format: fmt)
-            engine.prepare()
-            try engine.start()
-        }
-        inEngine = engine
-    }
-
-    // MARK: détection (Goertzel sur la fréquence exacte du signal)
-    private func process(_ buffer: AVAudioPCMBuffer) {
-        guard let data = buffer.floatChannelData else { return }
-        let channels = Int(buffer.format.channelCount)
-        let n = Int(buffer.frameLength)
-        guard n > 0, channels > 0 else { return }
-        let ch = min(max(rtInCh, 0), channels - 1)
-        let interleaved = buffer.format.isInterleaved
-        let base = interleaved ? data[0] : data[ch]
-        let stride = interleaved ? channels : 1
-        let offset = interleaved ? ch : 0
-
-        let w = 2 * Double.pi * rtToneHz / buffer.format.sampleRate
-        let c = 2 * cos(w)
-        var s1 = 0.0, s2 = 0.0
-        for i in 0..<n {
-            let s = Double(base[i * stride + offset]) + c * s1 - s2
-            s2 = s1
-            s1 = s
-        }
-        let power = s1 * s1 + s2 * s2 - c * s1 * s2
-        let amp = 2 * sqrt(max(power, 0)) / Double(n)
-        let lvl = 20 * log10(amp + 1e-9)
-
-        let now = ProcessInfo.processInfo.systemUptime
-        let pressed = rtInvert ? (lvl <= rtThreshold) : (lvl >= rtThreshold)
-        let released = rtInvert ? (lvl > rtThreshold + rtHyst) : (lvl < rtThreshold - rtHyst)
-        var fire = false
-        if pressed {
-            if aboveSince == nil { aboveSince = now }
-            if !latched, rtArmed, let t = aboveSince, now - t >= rtHold {
-                latched = true
-                rtArmed = false
-                fire = true
-            }
-        } else if released {
-            aboveSince = nil
-            latched = false
-        }
-
-        DispatchQueue.main.async {
-            self.level = lvl
-            if self.calibrating != nil { self.calibValues.append(lvl) }
-            if fire { self.trigger(source: "buzzer") }
-        }
+        endLock(rearm: false)
+        addLog("Écoute arrêtée")
     }
 
     // MARK: déclenchement
     func trigger(source: String) {
-        rtArmed = false
+        dsp?.armed = false
         guard armed, !locked else {
             addLog("appui ignoré (\(locked ? "verrou en cours" : "désarmé"))")
             return
@@ -340,14 +207,13 @@ final class BuzzerInput: ObservableObject {
 
     private func beginLock() {
         lockTimer?.invalidate()
+        guard lockSeconds > 0 else { endLock(rearm: true); return }
         locked = true
-        lockRemaining = lockSeconds
-        let end = Date().addingTimeInterval(lockSeconds)
-        lockTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] t in
-            guard let self = self else { t.invalidate(); return }
-            self.lockRemaining = max(0, end.timeIntervalSinceNow)
-            if self.lockRemaining <= 0 { self.endLock(rearm: true) }
-        }
+        lockEnd = Date().addingTimeInterval(lockSeconds)
+        dsp?.armed = false
+        let t = Timer(timeInterval: lockSeconds, repeats: false) { [weak self] _ in self?.endLock(rearm: true) }
+        RunLoop.main.add(t, forMode: .common)
+        lockTimer = t
     }
 
     func endLock(rearm: Bool) {
@@ -355,43 +221,47 @@ final class BuzzerInput: ObservableObject {
         lockTimer = nil
         let wasLocked = locked
         locked = false
-        lockRemaining = 0
-        rtArmed = armed
+        lockEnd = nil
+        dsp?.armed = armed
         if wasLocked && rearm { addLog("Fin du verrou, prêt") }
     }
 
     func setArmed(_ value: Bool) {
         armed = value
-        rtArmed = value && !locked
+        dsp?.armed = value && !locked
         addLog(value ? "Armé" : "Désarmé")
     }
 
     // MARK: calibration
     func calibrate(_ mode: String) {
-        guard running else { addLog("Démarre d'abord l'audio"); return }
-        calibValues = []
+        guard listening, let d = dsp else { addLog("Démarre d'abord l'écoute"); return }
         calibrating = mode
-        let wasArmed = armed
-        rtArmed = false
+        d.beginCalibration()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            let v = self.calibValues
+            d.calibrating = false
             self.calibrating = nil
-            self.rtArmed = wasArmed && !self.locked
-            guard !v.isEmpty else { self.addLog("Calibration : aucun signal reçu"); return }
+            guard let avg = d.calAverage else { self.addLog("Mesure : aucun signal reçu"); return }
+            let st = CalStats(min: d.calMin, max: d.calMax, avg: avg)
             if mode == "repos" {
-                self.idleMax = v.max()
-                self.addLog(String(format: "Repos : max %.1f dB", self.idleMax!))
+                self.idle = st
+                self.addLog(String(format: "Repos : %.1f dB (de %.1f à %.1f)", st.avg, st.min, st.max))
             } else {
-                self.pressAvg = v.reduce(0, +) / Double(v.count)
-                self.addLog(String(format: "Appui : moyenne %.1f dB", self.pressAvg!))
+                self.press = st
+                self.addLog(String(format: "Appui : %.1f dB (de %.1f à %.1f)", st.avg, st.min, st.max))
             }
-            if let a = self.idleMax, let b = self.pressAvg {
-                self.threshold = ((a + b) / 2).rounded()
-                self.invert = b < a
-                let gap = abs(b - a)
-                self.addLog(String(format: "Seuil réglé à %.0f dB, écart %.0f dB%@", self.threshold, gap,
-                                   gap < 20 ? " : TROP FAIBLE, voir le tuto" : " : OK"))
-            }
+            guard let a = self.idle, let b = self.press else { return }
+            let inverted = b.avg < a.avg
+            let low = inverted ? b.max : a.max      // haut de l'état « sans signal »
+            let high = inverted ? a.min : b.min     // bas de l'état « avec signal »
+            let gap = high - low
+            self.loading = true
+            self.invert = inverted
+            self.threshold = ((low + high) / 2).rounded()
+            self.hysteresis = min(12, max(3, (gap / 4).rounded()))
+            self.loading = false
+            self.changed()
+            self.addLog(String(format: "Seuil %.0f dB, hystérésis %.0f dB, %@, écart %.0f dB%@", self.threshold, self.hysteresis,
+                               inverted ? "inversé" : "normal", gap, gap < 20 ? " : TROP FAIBLE (monte le niveau du signal ou le gain d'entrée)" : " : OK"))
         }
     }
 }

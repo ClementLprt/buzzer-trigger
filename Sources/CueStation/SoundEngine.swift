@@ -4,11 +4,13 @@ import CoreAudio
 import Foundation
 import os
 
-// Moteur de diffusion : un seul AVAudioEngine sur la carte de diffusion (CQ12T...),
-// toutes les pistes sont lues en streaming et mixées à la main dans le rendu,
-// ce qui permet d'envoyer chaque zone sur les canaux de sortie voulus.
+// Moteur audio v7 : un seul IOProc Core Audio sur la carte (CQ12T...), en entrée ET en sortie.
+// - Les sons sont décodés une fois en mémoire au taux de la carte : aucune lecture disque
+//   ni conversion pendant le show, aucun thread par son.
+// - Le signal du buzzer part et revient dans le même cycle audio : la détection ne dépend
+//   ni de l'interface ni d'un second moteur, et le canal d'entrée est lu explicitement.
 
-/// Petit verrou pour les échanges entre le thread audio, le thread de lecture fichier et l'interface.
+/// Petit verrou (l'audio n'attend jamais : il utilise tryLock).
 final class Lock {
     private let p: UnsafeMutablePointer<os_unfair_lock>
     init() {
@@ -18,59 +20,11 @@ final class Lock {
     deinit { p.deallocate() }
     @inline(__always) func lock() { os_unfair_lock_lock(p) }
     @inline(__always) func unlock() { os_unfair_lock_unlock(p) }
+    @inline(__always) func tryLock() -> Bool { os_unfair_lock_trylock(p) }
     @inline(__always) func run<T>(_ body: () -> T) -> T {
         os_unfair_lock_lock(p)
         defer { os_unfair_lock_unlock(p) }
         return body()
-    }
-}
-
-/// Tampon circulaire stéréo (un écrivain : le thread fichier, un lecteur : le rendu audio).
-final class Ring {
-    let capacity: Int
-    private let data: UnsafeMutablePointer<Float>
-    private var readPos = 0
-    private var writePos = 0
-    private let lock = Lock()
-
-    init(frames: Int) {
-        capacity = max(4096, frames)
-        data = .allocate(capacity: capacity * 2)
-        data.initialize(repeating: 0, count: capacity * 2)
-    }
-    deinit { data.deallocate() }
-
-    var available: Int { lock.run { writePos - readPos } }
-    var free: Int { capacity - available }
-
-    func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, count: Int) -> Int {
-        let (r, w) = lock.run { (readPos, writePos) }
-        let n = min(count, capacity - (w - r))
-        guard n > 0 else { return 0 }
-        var idx = w % capacity
-        for i in 0..<n {
-            data[idx * 2] = left[i]
-            data[idx * 2 + 1] = right[i]
-            idx += 1
-            if idx == capacity { idx = 0 }
-        }
-        lock.run { writePos += n }
-        return n
-    }
-
-    func read(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, count: Int) -> Int {
-        let (r, w) = lock.run { (readPos, writePos) }
-        let n = min(count, w - r)
-        guard n > 0 else { return 0 }
-        var idx = r % capacity
-        for i in 0..<n {
-            left[i] = data[idx * 2]
-            right[i] = data[idx * 2 + 1]
-            idx += 1
-            if idx == capacity { idx = 0 }
-        }
-        lock.run { readPos += n }
-        return n
     }
 }
 
@@ -80,161 +34,250 @@ final class ZoneState {
     var right = 1         // -1 = zone mono (tout sur left)
     var gain: Float = 1
     var muted = false
-    var duck: Float = 1   // baisse pendant le son du buzzer
+    var duck: Float = 1   // baisse pendant un son « baisser les zones »
     var peak: Float = 0   // crête depuis la dernière lecture (vu-mètre)
 }
 
 struct MarkerRT {
-    let frame: Int        // position dans un passage de la piste, en échantillons de sortie
+    let frame: Int        // position dans un passage du son, en échantillons de la carte
     let cueID: UUID
     let label: String
 }
 
-/// Une piste en cours de lecture.
+/// Un son entièrement décodé en mémoire (stéréo, au taux de la carte).
+final class TrackBuffer {
+    let left: UnsafeMutablePointer<Float>
+    let right: UnsafeMutablePointer<Float>
+    let frames: Int
+    let sampleRate: Double
+    let path: String
+
+    private init(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int, sampleRate: Double, path: String) {
+        self.left = left
+        self.right = right
+        self.frames = frames
+        self.sampleRate = sampleRate
+        self.path = path
+    }
+
+    deinit {
+        left.deallocate()
+        right.deallocate()
+    }
+
+    var megabytes: Double { Double(frames * 8) / 1_048_576 }
+
+    struct DecodeError: LocalizedError {
+        let errorDescription: String?
+        init(_ s: String) { errorDescription = s }
+    }
+
+    /// Décode tout le fichier (wav, aiff, mp3, m4a...) au taux voulu.
+    static func decode(path: String, sampleRate: Double) throws -> TrackBuffer {
+        let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let src = file.processingFormat
+        let srcCh = Int(src.channelCount)
+        guard srcCh > 0, file.length > 0 else { throw DecodeError("fichier vide") }
+        guard let dst = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false),
+              let conv = AVAudioConverter(from: src, to: dst) else { throw DecodeError("conversion impossible") }
+        conv.channelMap = srcCh == 1 ? [0, 0] : [0, 1]
+        conv.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+
+        let capacity = Int(Double(file.length) * sampleRate / src.sampleRate * 1.01) + 16384
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        let r = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        l.initialize(repeating: 0, count: capacity)
+        r.initialize(repeating: 0, count: capacity)
+
+        let chunk: AVAudioFrameCount = 32768
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: chunk),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: dst, frameCapacity: chunk) else {
+            l.deallocate(); r.deallocate()
+            throw DecodeError("mémoire insuffisante")
+        }
+        var ended = false
+        var written = 0
+        var idle = 0
+        while true {
+            outBuf.frameLength = 0
+            var err: NSError?
+            let status = conv.convert(to: outBuf, error: &err) { _, st in
+                if ended { st.pointee = .endOfStream; return nil }
+                do { try file.read(into: inBuf, frameCount: chunk) } catch {
+                    ended = true; st.pointee = .endOfStream; return nil
+                }
+                if inBuf.frameLength == 0 { ended = true; st.pointee = .endOfStream; return nil }
+                st.pointee = .haveData
+                return inBuf
+            }
+            if status == .error {
+                l.deallocate(); r.deallocate()
+                throw DecodeError(err?.localizedDescription ?? "erreur de décodage")
+            }
+            let n = Int(outBuf.frameLength)
+            if n > 0, let d = outBuf.floatChannelData {
+                let m = min(n, capacity - written)
+                if m > 0 {
+                    (l + written).update(from: d[0], count: m)
+                    (r + written).update(from: d[1], count: m)
+                    written += m
+                }
+                idle = 0
+            } else {
+                idle += 1
+            }
+            if status == .endOfStream || (ended && n == 0) || idle > 8 { break }
+        }
+        guard written > 0 else {
+            l.deallocate(); r.deallocate()
+            throw DecodeError("aucun échantillon lu")
+        }
+        return TrackBuffer(left: l, right: r, frames: written, sampleRate: sampleRate, path: path)
+    }
+}
+
+/// Un son en cours de lecture.
 final class Voice {
     let trackID: UUID
     let trackName: String
     let zone: ZoneState
-    let ring: Ring
-    let sampleRate: Double
+    let buffer: TrackBuffer
     let loop: Bool
-    let ducks: Bool               // baisse les zones cochées tant qu'elle joue
-    let iterationFrames: Int     // longueur d'un passage en échantillons de sortie
-    let startFrame: Int          // décalage de départ (lecture depuis le curseur)
+    let ducks: Bool
+    let startFrame: Int
 
-    var gain: Float              // volume de la piste (écrit par l'interface)
+    var gain: Float              // volume du son (écrit par l'interface)
     var fadeTarget: Float = 1    // 0 = arrêt en fondu
     var rampSeconds: Float = 0.08
 
-    // rendu audio
+    // écrits par le thread audio
+    fileprivate var pos: Int
     fileprivate var current: Float = -1
-    fileprivate let scratchL: UnsafeMutablePointer<Float>
-    fileprivate let scratchR: UnsafeMutablePointer<Float>
-    fileprivate static let scratchSize = 8192
+    private(set) var played = 0
+    private(set) var finished = false
 
-    // compteurs partagés
-    private let lock = Lock()
-    private var consumed = 0
-    private var _finished = false
-    private var _eof = false
-    private var _cancelled = false
-
-    // file des marqueurs (accédés seulement sur la file des marqueurs)
+    // marqueurs (file des marqueurs seulement)
     var markers: [MarkerRT]
     var lastAbs: Int
 
-    init(trackID: UUID, trackName: String, zone: ZoneState, sampleRate: Double, loop: Bool, ducks: Bool,
-         fileFrames: Int64, fileRate: Double, startSeconds: Double, gain: Float, markers: [MarkerRT]) {
+    init(trackID: UUID, trackName: String, zone: ZoneState, buffer: TrackBuffer, loop: Bool, ducks: Bool,
+         startSeconds: Double, gain: Float, markers: [MarkerRT]) {
         self.trackID = trackID
         self.trackName = trackName
         self.zone = zone
-        self.sampleRate = sampleRate
+        self.buffer = buffer
         self.loop = loop
         self.ducks = ducks
         self.gain = gain
         self.markers = markers
-        ring = Ring(frames: Int(sampleRate * 3))
-        iterationFrames = max(1, Int((Double(fileFrames) * sampleRate / max(1, fileRate)).rounded()))
-        startFrame = max(0, min(iterationFrames - 1, Int(startSeconds * sampleRate)))
+        startFrame = max(0, min(buffer.frames - 1, Int(startSeconds * buffer.sampleRate)))
+        pos = startFrame
         lastAbs = startFrame - 1
-        scratchL = .allocate(capacity: Voice.scratchSize)
-        scratchR = .allocate(capacity: Voice.scratchSize)
-        scratchL.initialize(repeating: 0, count: Voice.scratchSize)
-        scratchR.initialize(repeating: 0, count: Voice.scratchSize)
     }
 
-    deinit {
-        scratchL.deallocate()
-        scratchR.deallocate()
-    }
+    var iterationFrames: Int { buffer.frames }
+    var sampleRate: Double { buffer.sampleRate }
+    var absoluteFrame: Int { startFrame + played }
+    func markFinished() { finished = true }
 
-    var finished: Bool { lock.run { _finished } }
-    var eof: Bool { lock.run { _eof } }
-    var cancelled: Bool { lock.run { _cancelled } }
-    func markFinished() { lock.run { _finished = true; _cancelled = true } }
-    fileprivate func markEOF() { lock.run { _eof = true } }
-    fileprivate func advance(_ n: Int) { lock.run { consumed += n } }
-
-    /// Position absolue (échantillons de sortie depuis le début de la piste, boucles comprises).
-    var absoluteFrame: Int { lock.run { startFrame + consumed } }
-
-    /// Position dans la piste, en secondes.
     var positionSeconds: Double {
         let a = absoluteFrame
         let p = loop ? a % iterationFrames : min(a, iterationFrames)
         return Double(p) / sampleRate
     }
 
-    // MARK: lecture du fichier (thread dédié)
-    func startFilling(file: AVAudioFile) {
-        let t = Thread { [self] in self.fillLoop(file) }
-        t.qualityOfService = .userInitiated
-        t.name = "Lecture \(trackName)"
-        t.start()
+    fileprivate func advance(_ n: Int, ended: Bool) {
+        played += n
+        if ended { finished = true }
+    }
+}
+
+/// Signal et détection du buzzer, exécutés dans le cycle audio.
+final class BuzzerDSP {
+    // réglages (écrits par l'interface)
+    var enabled = false
+    var toneOn = true
+    var outCh = 2               // 0 = premier canal
+    var inCh = 0
+    var toneHz = 300.0
+    var toneAmp: Float = 0.708
+    var threshold = -30.0
+    var hysteresis = 6.0
+    var holdSeconds = 0.04
+    var invert = false
+    var armed = true            // armé et pas verrouillé
+
+    // état (thread audio)
+    fileprivate var phase = 0.0
+    fileprivate var s1 = 0.0, s2 = 0.0, count = 0
+    fileprivate var pressedFrames = 0
+    fileprivate var latched = true      // il faut voir l'état « repos » avant le premier déclenchement
+    private(set) var level = -120.0
+    private(set) var inputSeen = false
+
+    // calibration (moyenne, min, max des niveaux mesurés)
+    var calibrating = false
+    private(set) var calMin = 0.0, calMax = 0.0, calSum = 0.0, calCount = 0
+
+    /// Appelé (sur la file principale) à chaque appui détecté.
+    var onFire: (() -> Void)?
+
+    func resetDetection() {
+        s1 = 0; s2 = 0; count = 0
+        pressedFrames = 0
+        latched = true
+        inputSeen = false
     }
 
-    private func fillLoop(_ file: AVAudioFile) {
-        let src = file.processingFormat
-        let srcCh = Int(src.channelCount)
-        let sameRate = abs(src.sampleRate - sampleRate) < 0.5
-        let chunk: AVAudioFrameCount = 4096
-        var converter: AVAudioConverter? = nil
-        var outFmt = src
-        if !sameRate {
-            guard let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate,
-                                        channels: AVAudioChannelCount(min(max(srcCh, 1), 2)), interleaved: false),
-                  let c = AVAudioConverter(from: src, to: f) else { markEOF(); return }
-            outFmt = f
-            converter = c
+    func beginCalibration() {
+        calMin = .infinity; calMax = -.infinity; calSum = 0; calCount = 0
+        calibrating = true
+    }
+
+    var calAverage: Double? { calCount > 0 ? calSum / Double(calCount) : nil }
+
+    /// Analyse un bloc d'entrée (fenêtres de 10 ms, Goertzel à la fréquence du signal).
+    fileprivate func analyze(_ p: UnsafePointer<Float>, stride: Int, frames: Int, sampleRate: Double) {
+        let window = max(64, Int(sampleRate * 0.01))
+        let w = 2 * Double.pi * toneHz / sampleRate
+        let c = 2 * cos(w)
+        var a = s1, b = s2, n = count
+        for i in 0..<frames {
+            let s = Double(p[i * stride]) + c * a - b
+            b = a
+            a = s
+            n += 1
+            if n >= window {
+                let power = max(0, a * a + b * b - c * a * b)
+                let amp = 2 * sqrt(power) / Double(n)
+                evaluate(20 * log10(amp + 1e-9), frames: n, sampleRate: sampleRate)
+                a = 0; b = 0; n = 0
+            }
         }
-        guard let out = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: chunk) else { markEOF(); return }
-        file.framePosition = max(0, min(file.length - 1, AVAudioFramePosition(Double(startFrame) / sampleRate * src.sampleRate)))
+        s1 = a; s2 = b; count = n
+    }
 
-        while !cancelled {
-            if ring.free < Int(chunk) * 2 {
-                usleep(4000)
-                continue
+    private func evaluate(_ lvl: Double, frames: Int, sampleRate: Double) {
+        level = lvl
+        inputSeen = true
+        if calibrating {
+            calMin = min(calMin, lvl); calMax = max(calMax, lvl); calSum += lvl; calCount += 1
+            pressedFrames = 0
+            return
+        }
+        let pressed = invert ? (lvl <= threshold) : (lvl >= threshold)
+        let released = invert ? (lvl > threshold + hysteresis) : (lvl < threshold - hysteresis)
+        if pressed {
+            pressedFrames += frames
+            let hold = max(frames, Int(holdSeconds * sampleRate))
+            if !latched && armed && pressedFrames >= hold {
+                latched = true
+                armed = false
+                if let f = onFire { DispatchQueue.main.async(execute: f) }
             }
-            var reachedEnd = false
-            out.frameLength = 0
-            if let conv = converter {
-                var err: NSError?
-                var sawEnd = false
-                let status = conv.convert(to: out, error: &err) { _, st in
-                    if sawEnd { st.pointee = .endOfStream; return nil }
-                    guard let inb = AVAudioPCMBuffer(pcmFormat: src, frameCapacity: chunk) else {
-                        st.pointee = .endOfStream; return nil
-                    }
-                    do { try file.read(into: inb, frameCount: chunk) } catch { sawEnd = true; st.pointee = .endOfStream; return nil }
-                    if inb.frameLength == 0 { sawEnd = true; st.pointee = .endOfStream; return nil }
-                    st.pointee = .haveData
-                    return inb
-                }
-                if status == .endOfStream || status == .error || sawEnd && out.frameLength == 0 { reachedEnd = true }
-            } else {
-                do { try file.read(into: out, frameCount: chunk) } catch { out.frameLength = 0 }
-                if out.frameLength == 0 || file.framePosition >= file.length { reachedEnd = true }
-            }
-
-            let n = Int(out.frameLength)
-            if n > 0, let d = out.floatChannelData {
-                let l = d[0]
-                let r = out.format.channelCount > 1 ? d[1] : d[0]
-                var written = 0
-                while written < n && !cancelled {
-                    written += ring.write(left: l + written, right: r + written, count: n - written)
-                    if written < n { usleep(3000) }
-                }
-            }
-            if reachedEnd {
-                if loop {
-                    file.framePosition = 0
-                    converter?.reset()
-                } else {
-                    markEOF()
-                    return
-                }
-            }
+        } else if released {
+            pressedFrames = 0
+            latched = false
         }
     }
 }
@@ -242,13 +285,29 @@ final class Voice {
 final class SoundEngine {
     private(set) var running = false
     private(set) var channels = 0
+    private(set) var inputChannels = 0
     private(set) var sampleRate = 48000.0
     private(set) var deviceName = ""
+    private(set) var deviceID = AudioDeviceID(0)
 
-    private var engine: AVAudioEngine?
+    let buzzer = BuzzerDSP()
+    /// Nombre de cycles audio exécutés (le chien de garde vérifie qu'il avance).
+    private(set) var cycles: UInt64 = 0
+    private(set) var overloads = 0
+    /// Appelé sur la file principale si la carte disparaît ou change de fréquence.
+    var onDeviceProblem: ((String) -> Void)?
+
+    private var procID: AudioDeviceIOProcID?
     private let lock = Lock()
     private var rtVoices: [Voice] = []
+    private var ioVoices: [Voice] = []
     private var zones: [UUID: ZoneState] = [:]
+    private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+
+    // correspondance canal → tampon (préallouée)
+    private static let maxCh = 128
+    private let outBase = UnsafeMutablePointer<UnsafeMutablePointer<Float>?>.allocate(capacity: SoundEngine.maxCh)
+    private let outStride = UnsafeMutablePointer<Int>.allocate(capacity: SoundEngine.maxCh)
 
     let markerQueue = DispatchQueue(label: "fr.ohmylord.cuestation.markers", qos: .userInteractive)
     private var markerTimer: DispatchSourceTimer?
@@ -258,6 +317,17 @@ final class SoundEngine {
     struct EngineError: LocalizedError {
         let errorDescription: String?
         init(_ s: String) { errorDescription = s }
+    }
+
+    init() {
+        outBase.initialize(repeating: nil, count: SoundEngine.maxCh)
+        outStride.initialize(repeating: 1, count: SoundEngine.maxCh)
+    }
+
+    deinit {
+        stop()
+        outBase.deallocate()
+        outStride.deallocate()
     }
 
     // MARK: zones
@@ -302,97 +372,221 @@ final class SoundEngine {
     // MARK: démarrage
     func start(device: AudioDevice) throws {
         stop()
-        let engine = AVAudioEngine()
-        let output = engine.outputNode
-        guard let au = output.audioUnit else { throw EngineError("unité audio introuvable") }
-        var dev = device.id
-        let st = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                      &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
-        if st != noErr { throw EngineError("impossible de sélectionner \(device.name) (code \(st))") }
-        let hw = output.outputFormat(forBus: 0)
-        guard hw.sampleRate > 0, hw.channelCount > 0 else { throw EngineError("sortie \(device.name) indisponible") }
-        guard let fmt = AudioDevices.format(sampleRate: hw.sampleRate, channels: hw.channelCount) else {
-            throw EngineError("format de sortie non géré")
+        let id = device.id
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &rate) == noErr, rate > 0 else {
+            throw EngineError("\(device.name) ne répond pas")
         }
-        sampleRate = hw.sampleRate
-        channels = Int(hw.channelCount)
+        let outCh = AudioDevices.channels(id, kAudioObjectPropertyScopeOutput)
+        guard outCh > 0 else { throw EngineError("\(device.name) n'a pas de sortie") }
+        guard AudioDevices.isFloat(id, kAudioObjectPropertyScopeOutput) else { throw EngineError("format de \(device.name) non géré") }
+
+        // tampon de 512 échantillons : plus de marge pour les Mac moins puissants
+        var frames = UInt32(512)
+        addr.mSelector = kAudioDevicePropertyBufferFrameSize
+        _ = AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
+
+        sampleRate = rate
+        channels = min(outCh, SoundEngine.maxCh)
+        inputChannels = AudioDevices.channels(id, kAudioObjectPropertyScopeInput)
         deviceName = device.name
-        let source = AVAudioSourceNode(format: fmt) { [unowned self] _, _, frameCount, bufferList -> OSStatus in
-            self.render(frames: Int(frameCount), bufferList: bufferList)
-            return noErr
+        deviceID = id
+        buzzer.resetDetection()
+
+        var proc: AudioDeviceIOProcID?
+        var st = AudioDeviceCreateIOProcIDWithBlock(&proc, id, nil) { [unowned self] _, inData, _, outData, _ in
+            self.io(input: inData, output: outData)
         }
-        engine.attach(source)
-        engine.connect(source, to: output, format: fmt)
-        engine.prepare()
-        try engine.start()
-        self.engine = engine
+        guard st == noErr, let p = proc else { throw EngineError("impossible d'ouvrir \(device.name) (code \(st))") }
+        st = AudioDeviceStart(id, p)
+        guard st == noErr else {
+            AudioDeviceDestroyIOProcID(id, p)
+            throw EngineError("impossible de démarrer \(device.name) (code \(st))")
+        }
+        procID = p
         running = true
+        watch(id)
         startMarkerTimer()
     }
 
     func stop() {
         markerTimer?.cancel()
         markerTimer = nil
+        unwatch()
+        if let p = procID {
+            AudioDeviceStop(deviceID, p)
+            AudioDeviceDestroyIOProcID(deviceID, p)
+        }
+        procID = nil
         stopAllImmediately()
-        engine?.stop()
-        engine = nil
+        ioVoices = []
         running = false
     }
 
-    // MARK: rendu (thread audio)
-    private func render(frames n: Int, bufferList: UnsafeMutablePointer<AudioBufferList>) {
-        let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
-        for b in buffers {
-            if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
+    // MARK: surveillance de la carte
+    private func watch(_ id: AudioDeviceID) {
+        let items: [(AudioObjectPropertySelector, String)] = [
+            (kAudioDevicePropertyDeviceIsAlive, "alive"),
+            (kAudioDevicePropertyNominalSampleRate, "rate"),
+            (kAudioDeviceProcessorOverload, "overload"),
+        ]
+        for (sel, kind) in items {
+            var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self = self, self.running else { return }
+                switch kind {
+                case "overload":
+                    self.overloads += 1
+                case "rate":
+                    var r = Float64(0)
+                    var s = UInt32(MemoryLayout<Float64>.size)
+                    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                                       mScope: kAudioObjectPropertyScopeGlobal,
+                                                       mElement: kAudioObjectPropertyElementMain)
+                    if AudioObjectGetPropertyData(id, &a, 0, nil, &s, &r) == noErr, r > 0, abs(r - self.sampleRate) > 0.5 {
+                        self.onDeviceProblem?(String(format: "la fréquence de la carte est passée à %.0f Hz", r))
+                    }
+                default:
+                    var alive = UInt32(1)
+                    var s = UInt32(MemoryLayout<UInt32>.size)
+                    var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+                                                       mScope: kAudioObjectPropertyScopeGlobal,
+                                                       mElement: kAudioObjectPropertyElementMain)
+                    if AudioObjectGetPropertyData(id, &a, 0, nil, &s, &alive) != noErr || alive == 0 {
+                        self.onDeviceProblem?("la carte a été débranchée")
+                    }
+                }
+            }
+            if AudioObjectAddPropertyListenerBlock(id, &addr, DispatchQueue.main, block) == noErr {
+                listeners.append((addr, block))
+            }
         }
-        let vs = lock.run { rtVoices }
-        guard !vs.isEmpty else { return }
-        let count = min(n, Voice.scratchSize)
-        let sr = Float(sampleRate)
+    }
 
-        for v in vs {
+    private func unwatch() {
+        for (a, b) in listeners {
+            var addr = a
+            AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, b)
+        }
+        listeners = []
+    }
+
+    // MARK: cycle audio (thread temps réel)
+    private func io(input: UnsafePointer<AudioBufferList>, output: UnsafeMutablePointer<AudioBufferList>) {
+        cycles &+= 1
+        let outs = UnsafeMutableAudioBufferListPointer(output)
+        var nch = 0
+        var frames = Int.max
+        for b in outs {
+            let c = Int(b.mNumberChannels)
+            guard c > 0 else { continue }
+            if let d = b.mData {
+                memset(d, 0, Int(b.mDataByteSize))
+                frames = min(frames, Int(b.mDataByteSize) / (4 * c))
+            }
+            let base = b.mData?.assumingMemoryBound(to: Float.self)
+            for k in 0..<c where nch < SoundEngine.maxCh {
+                outBase[nch] = base.map { $0 + k }
+                outStride[nch] = c
+                nch += 1
+            }
+        }
+        if frames == Int.max { frames = 0 }
+
+        // buzzer : entrée
+        let bz = buzzer
+        if bz.enabled {
+            let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            var first = 0
+            for b in ins {
+                let c = Int(b.mNumberChannels)
+                if bz.inCh >= first && bz.inCh < first + c, let d = b.mData, c > 0 {
+                    let n = Int(b.mDataByteSize) / (4 * c)
+                    bz.analyze(d.assumingMemoryBound(to: Float.self) + (bz.inCh - first), stride: c, frames: n, sampleRate: sampleRate)
+                    break
+                }
+                first += c
+            }
+        }
+        guard frames > 0 else { return }
+
+        // buzzer : signal
+        if bz.enabled && bz.toneOn && bz.outCh >= 0 && bz.outCh < nch, let p = outBase[bz.outCh] {
+            let st = outStride[bz.outCh]
+            let inc = 2 * Double.pi * bz.toneHz / sampleRate
+            let amp = bz.toneAmp
+            var ph = bz.phase
+            for i in 0..<frames {
+                p[i * st] += amp * Float(sin(ph))
+                ph += inc
+                if ph > 2 * Double.pi { ph -= 2 * Double.pi }
+            }
+            bz.phase = ph
+        }
+
+        // sons
+        if lock.tryLock() {
+            if ioVoices.count != rtVoices.count || !zip(ioVoices, rtVoices).allSatisfy({ $0 === $1 }) {
+                ioVoices = rtVoices
+            }
+            lock.unlock()
+        }
+        let sr = Float(sampleRate)
+        for v in ioVoices {
             if v.finished { continue }
-            let got = v.ring.read(left: v.scratchL, right: v.scratchR, count: count)
             let z = v.zone
             var target = v.fadeTarget * v.gain * z.gain * (z.muted ? 0 : 1)
             if !v.ducks { target *= z.duck }
             if v.current < 0 { v.current = target }
             let start = v.current
             let ramp = max(0.005, v.fadeTarget == 0 ? v.rampSeconds : 0.08)
-            let maxDelta = Float(count) / (ramp * sr)
+            let maxDelta = Float(frames) / (ramp * sr)
             var end = target
             if end > start + maxDelta { end = start + maxDelta } else if end < start - maxDelta { end = start - maxDelta }
             v.current = end
 
-            if got > 0 {
-                let step = (end - start) / Float(got)
-                let l = z.left, r = z.right
-                let lp: UnsafeMutablePointer<Float>? = (l >= 0 && l < buffers.count) ? buffers[l].mData?.assumingMemoryBound(to: Float.self) : nil
-                let rp: UnsafeMutablePointer<Float>? = (r >= 0 && r < buffers.count) ? buffers[r].mData?.assumingMemoryBound(to: Float.self) : nil
-                var g = start
-                var peak: Float = 0
-                for i in 0..<got {
-                    g += step
-                    let a = v.scratchL[i] * g
-                    let b = v.scratchR[i] * g
-                    if let lp = lp {
-                        if let rp = rp {
-                            lp[i] += a
-                            rp[i] += b
-                        } else {
-                            lp[i] += 0.5 * (a + b)
-                        }
-                    } else if let rp = rp {
-                        rp[i] += 0.5 * (a + b)
-                    }
-                    let m = max(abs(a), abs(b))
-                    if m > peak { peak = m }
+            let lp: UnsafeMutablePointer<Float>? = (z.left >= 0 && z.left < nch) ? outBase[z.left] : nil
+            let rp: UnsafeMutablePointer<Float>? = (z.right >= 0 && z.right < nch) ? outBase[z.right] : nil
+            let ls = z.left >= 0 && z.left < nch ? outStride[z.left] : 1
+            let rs = z.right >= 0 && z.right < nch ? outStride[z.right] : 1
+            let L = v.buffer.left, R = v.buffer.right, total = v.buffer.frames
+            var p = v.pos
+            var g = start
+            let step = (end - start) / Float(frames)
+            var peak: Float = 0
+            var done = 0
+            var ended = false
+            for i in 0..<frames {
+                if p >= total {
+                    if v.loop { p = 0 } else { ended = true; break }
                 }
-                if peak > z.peak { z.peak = peak }
-                v.advance(got)
+                g += step
+                let a = L[p] * g
+                let b = R[p] * g
+                if let lp = lp {
+                    if let rp = rp {
+                        lp[i * ls] += a
+                        rp[i * rs] += b
+                    } else {
+                        lp[i * ls] += 0.5 * (a + b)
+                    }
+                } else if let rp = rp {
+                    rp[i * rs] += 0.5 * (a + b)
+                }
+                let m = max(abs(a), abs(b))
+                if m > peak { peak = m }
+                p += 1
+                done += 1
             }
-            if v.fadeTarget == 0 && end <= 0.0001 { v.markFinished() }
-            else if got < count && v.eof && v.ring.available == 0 { v.markFinished() }
+            if !v.loop && p >= total { ended = true }
+            v.pos = p
+            if peak > z.peak { z.peak = peak }
+            v.advance(done, ended: ended || (v.fadeTarget == 0 && end <= 0.0001))
         }
     }
 
@@ -419,15 +613,11 @@ final class SoundEngine {
                 var it = firstIt
                 while it <= lastIt {
                     let occ = it * len + m.frame
-                    if occ > last && occ <= now { fire(m, voice: v) }
+                    if occ > last && occ <= now { onMarker?(v, m) }
                     it += 1
                 }
             }
         }
-    }
-
-    private func fire(_ m: MarkerRT, voice: Voice) {
-        onMarker?(voice, m)
     }
 
     /// Remplace les marqueurs d'une voix en cours (depuis l'éditeur).

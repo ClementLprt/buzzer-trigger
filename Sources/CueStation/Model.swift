@@ -178,6 +178,8 @@ struct Show: Codable {
     var buzzerCueID: UUID?
     var panicCueID: UUID?
     var deviceUID: String = ""
+    var deviceName: String = ""
+    var buzzerSettings: BuzzerSettings?   // seulement dans les fichiers enregistrés / exportés
 
     init() {}
 
@@ -190,6 +192,8 @@ struct Show: Codable {
         buzzerCueID = c.value(.buzzerCueID, nil)
         panicCueID = c.value(.panicCueID, nil)
         deviceUID = c.value(.deviceUID, "")
+        deviceName = c.value(.deviceName, "")
+        buzzerSettings = c.value(.buzzerSettings, nil)
     }
 
     /// Show de départ : sorties et cues d'exemple, à modifier.

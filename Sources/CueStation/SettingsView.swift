@@ -27,28 +27,27 @@ struct LevelMeter: View {
     }
 }
 
+/// Niveau du retour buzzer (seule cette vue suit le niveau en direct).
+struct BuzzerLevel: View {
+    @EnvironmentObject var m: Meters
+    @EnvironmentObject var e: BuzzerInput
+    var body: some View {
+        LevelMeter(level: m.buzzerLevel, threshold: e.threshold, idle: e.idle?.avg, press: e.press?.avg)
+    }
+}
+
 struct SoundCardSettings: View {
     @EnvironmentObject var e: BuzzerInput
+    @EnvironmentObject var s: ShowController
 
     var body: some View {
         Form {
-            Picker("Sortie (envoi)", selection: $e.outUID) {
-                Text("Choisir…").tag("")
-                ForEach(e.devices.filter { $0.outputChannels > 0 }) { d in
-                    Text("\(d.name) (\(d.outputChannels) can.)").tag(d.uid)
-                }
+            Text("Carte : \(s.device?.name ?? "à choisir dans Diffusion")").foregroundColor(.secondary)
+            Picker("Signal envoyé sur la sortie", selection: $e.outChannel) {
+                ForEach(1...max(1, s.channelCount, e.outChannel), id: \.self) { Text("Sortie \($0)").tag($0) }
             }
-            Picker("Canal de sortie", selection: $e.outChannel) {
-                ForEach(1...max(1, e.outDevice?.outputChannels ?? 2), id: \.self) { Text("Sortie \($0)").tag($0) }
-            }
-            Picker("Entrée (retour)", selection: $e.inUID) {
-                Text("Choisir…").tag("")
-                ForEach(e.devices.filter { $0.inputChannels > 0 }) { d in
-                    Text("\(d.name) (\(d.inputChannels) can.)").tag(d.uid)
-                }
-            }
-            Picker("Canal d'entrée", selection: $e.inChannel) {
-                ForEach(1...max(1, e.inDevice?.inputChannels ?? 2), id: \.self) { Text("Entrée \($0)").tag($0) }
+            Picker("Retour du buzzer sur l'entrée", selection: $e.inChannel) {
+                ForEach(1...max(1, s.inputCount, e.inChannel), id: \.self) { Text("Entrée \($0)").tag($0) }
             }
             Toggle("Envoyer le signal", isOn: $e.toneOn)
             Stepper(value: $e.toneHz, in: 100...2000, step: 50) { Text("Fréquence : \(Int(e.toneHz)) Hz") }
@@ -70,9 +69,9 @@ struct DetectionSettings: View {
             HStack {
                 Button("Mesurer au repos") { e.calibrate("repos") }
                 Button("Mesurer en appuyant") { e.calibrate("appui") }
-            }.disabled(!e.running || e.calibrating != nil)
-            if let a = e.idleMax, let b = e.pressAvg {
-                let gap = abs(b - a)
+            }.disabled(!e.listening || e.calibrating != nil)
+            if let a = e.idle, let b = e.press {
+                let gap = b.avg < a.avg ? a.min - b.max : b.min - a.max
                 Text(String(format: "Écart repos/appui : %.0f dB", gap))
                     .foregroundColor(gap >= 20 ? .green : .red)
             }
@@ -87,8 +86,9 @@ struct SettingsView: View {
 
     private var buzzerStatus: (String, Color) {
         if !b.running { return ("ARRÊTÉ", .gray) }
+        if !s.running { return ("AUDIO ARRÊTÉ", .red) }
         if b.calibrating != nil { return ("MESURE…", .blue) }
-        if b.locked { return (String(format: "VERROU %.0f s", b.lockRemaining), .orange) }
+        if b.locked { return ("VERROU", .orange) }
         return b.armed ? ("PRÊT", .green) : ("DÉSARMÉ", .gray)
     }
 
@@ -145,12 +145,11 @@ struct SettingsView: View {
                             Button("Simuler un appui") { b.trigger(source: "appui simulé") }
                             Button("Fin de verrou") { b.endLock(rearm: true) }.disabled(!b.locked)
                             Spacer()
-                            Button("Rafraîchir les cartes") { b.refreshDevices() }
+                            Button("Rafraîchir les cartes") { s.refreshDevices() }
                         }
-                        LevelMeter(level: b.level, threshold: b.threshold, idle: b.idleMax, press: b.pressAvg)
-                            .frame(height: 30)
+                        BuzzerLevel().frame(height: 30)
                         HStack(alignment: .top, spacing: 12) {
-                            GroupBox("Carte son du buzzer") { SoundCardSettings().padding(6) }
+                            GroupBox("Canaux du buzzer") { SoundCardSettings().padding(6) }
                             GroupBox("Détection") { DetectionSettings().padding(6) }
                         }
                     }.padding(6)

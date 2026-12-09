@@ -8,7 +8,7 @@ struct DiffusionView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Circle().fill(s.running ? Color.green : Color.gray).frame(width: 22, height: 22)
-                Text(s.running ? "DIFFUSION EN COURS" : "DIFFUSION ARRÊTÉE").font(.system(size: 22, weight: .bold))
+                Text(s.running ? "AUDIO EN COURS" : "AUDIO ARRÊTÉ").font(.system(size: 22, weight: .bold))
                 if s.running {
                     Text(String(format: "%@ · %d sorties · %.0f Hz", s.sound.deviceName, s.sound.channels, s.sound.sampleRate))
                         .foregroundColor(.secondary)
@@ -32,17 +32,23 @@ struct DiffusionView: View {
                 .disabled(s.running)
                 Button("Rafraîchir") { s.refreshDevices() }.disabled(s.running)
                 if s.running {
-                    Button("Arrêter la diffusion") { s.stopEngine() }
+                    Button("Arrêter l'audio") { s.stopEngine() }
+                        .help("Coupe aussi l'écoute du buzzer")
                 } else {
-                    Button("Démarrer la diffusion") { s.start() }.keyboardShortcut(.defaultAction)
+                    Button("Démarrer l'audio") { s.start() }.keyboardShortcut(.defaultAction)
                 }
                 Divider().frame(height: 20)
                 Button("Lancer les boucles") { s.startAutoplay() }
                     .help("Lance tous les sons cochés « Au démarrage » (onglet Sons)")
                 Button("Tout couper (fondu 2 s)") { s.stopAll(fade: 2) }
                 Spacer()
-                Button("Ouvrir un show…") { s.openShow() }
-                Button("Enregistrer sous…") { s.saveAs() }
+                Menu("Show") {
+                    Button("Ouvrir un show…") { s.openShow() }
+                    Button("Enregistrer sous…") { s.saveAs() }
+                    Divider()
+                    Button("Exporter pour un autre Mac (show + sons)…") { s.exportPack() }
+                    Button("Retrouver les sons manquants…") { s.relinkMissing() }
+                }.frame(width: 90)
             }
 
             HStack {
@@ -103,34 +109,51 @@ struct ZoneCard: View {
                     Stepper(value: zb.duckDb, in: -60...0, step: 3) { Text(String(format: "%.0f dB", z.duckDb)).monospacedDigit() }
                         .disabled(!z.duckOnBuzzer)
                 }
-                ZoneMeter(db: s.levels[zoneID] ?? -120).frame(height: 10)
+                ZoneLevel(zoneID: zoneID).frame(height: 10)
                 let tracks = s.show.tracks.filter { $0.zoneID == zoneID }
                 if tracks.isEmpty {
                     Text("Aucun son dans cette zone : choisis la zone d'un son dans l'onglet Sons.")
                         .font(.caption).foregroundColor(.secondary)
                 } else {
                     ForEach(tracks) { t in
-                        let pos = s.positions[t.id]
+                        let on = s.playing.contains(t.id)
                         HStack(spacing: 6) {
                             Button(action: {
-                                if pos != nil { s.stop(t.id, fade: 1) } else { s.play(t.id) }
+                                if on { s.stop(t.id, fade: 1) } else { s.play(t.id) }
                             }) {
-                                Image(systemName: pos != nil ? "stop.fill" : "play.fill").frame(width: 16)
+                                Image(systemName: on ? "stop.fill" : "play.fill").frame(width: 16)
                             }
                             Text(t.name).lineLimit(1)
                             if t.loop { Image(systemName: "repeat").foregroundColor(.secondary) }
                             Spacer()
-                            if let p = pos {
-                                ProgressView(value: min(1, p / max(0.001, t.duration))).frame(width: 90)
-                                Text(timeString(p)).font(.caption).monospacedDigit()
-                            } else {
-                                Text(timeString(t.duration)).font(.caption).foregroundColor(.secondary).monospacedDigit()
-                            }
+                            TrackProgress(trackID: t.id, duration: t.duration)
                         }
                     }
                 }
             }
             .padding(4)
+        }
+    }
+}
+
+/// Vu-mètre d'une zone (seule cette petite vue suit les niveaux).
+struct ZoneLevel: View {
+    @EnvironmentObject var m: Meters
+    let zoneID: UUID
+    var body: some View { ZoneMeter(db: m.levels[zoneID] ?? -120) }
+}
+
+/// Avancement d'un son en cours.
+struct TrackProgress: View {
+    @EnvironmentObject var m: Meters
+    let trackID: UUID
+    let duration: Double
+    var body: some View {
+        if let p = m.positions[trackID] {
+            ProgressView(value: min(1, p / max(0.001, duration))).frame(width: 90)
+            Text(timeString(p)).font(.caption).monospacedDigit()
+        } else {
+            Text(timeString(duration)).font(.caption).foregroundColor(.secondary).monospacedDigit()
         }
     }
 }

@@ -1,8 +1,17 @@
 import AppKit
+import CoreAudio
 import AVFoundation
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Valeurs qui bougent en continu (vu-mètres, positions) : séparées du show pour que
+/// seules les petites vues qui les affichent se redessinent, pas toute la fenêtre.
+final class Meters: ObservableObject {
+    @Published var positions: [UUID: Double] = [:]    // son → position (s)
+    @Published var levels: [UUID: Double] = [:]       // zone → crête (dBFS)
+    @Published var buzzerLevel: Double = -120
+}
 
 /// Cœur de l'appli : le show (cues, sorties MIDI, zones, sons), l'exécution des cues et la diffusion.
 final class ShowController: ObservableObject {
@@ -10,15 +19,26 @@ final class ShowController: ObservableObject {
     @Published var devices: [AudioDevice] = []
     @Published var midiDestinations: [MIDIDestination] = []
     @Published var running = false
-    @Published var positions: [UUID: Double] = [:]    // son → position (s)
-    @Published var levels: [UUID: Double] = [:]       // zone → crête (dBFS)
+    @Published var playing: Set<UUID> = []             // sons en cours
     @Published var peaks: [UUID: [Float]] = [:]       // son → forme d'onde
     @Published var ducking = false
     @Published var lastCue: (id: UUID, date: Date)?
     @Published var log: [String] = []
 
     let sound = SoundEngine()
+    let meters = Meters()
+    weak var buzzer: BuzzerInput?
     private var uiTimer: Timer?
+    private var cache: [UUID: TrackBuffer] = [:]
+    private var preloading: Set<UUID> = []
+    private let decodeQueue = DispatchQueue(label: "fr.ohmylord.cuestation.decode", qos: .userInitiated)
+    private var wantRunning = false            // la diffusion doit tourner (reprise auto si la carte revient)
+    private var resumeLoops: [UUID] = []       // boucles à relancer après une reprise
+    private var lastCycles: UInt64 = 0
+    private var lastCycleChange = Date()
+    private var lastRestart = Date.distantPast
+    private var lastOverloads = 0
+    private var activity: NSObjectProtocol?
     private var saveWork: DispatchWorkItem?
     private var computing: Set<UUID> = []
     private var pending: [DispatchWorkItem] = []
@@ -53,7 +73,11 @@ final class ShowController: ObservableObject {
         sound.onMarker = { [weak self] _, m in
             DispatchQueue.main.async { self?.go(m.cueID, from: "repère « \(m.label) »") }
         }
-        uiTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20, repeats: true) { [weak self] _ in self?.tick() }
+        sound.onDeviceProblem = { [weak self] msg in self?.deviceProblem(msg) }
+        watchDeviceList()
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        uiTimer = t
     }
 
     // MARK: journal
@@ -74,6 +98,11 @@ final class ShowController: ObservableObject {
                 sound.setMarkers(markersRT(t), for: v)
             }
         }
+        if old.tracks.map({ $0.path }) != show.tracks.map({ $0.path }) {
+            let ids = Set(show.tracks.map { $0.id })
+            for (id, b) in cache where !ids.contains(id) || track(id)?.path != b.path { cache[id] = nil }
+            if sound.running { preloadAll() }
+        }
         saveWork?.cancel()
         let snapshot = show
         let work = DispatchWorkItem {
@@ -84,35 +113,137 @@ final class ShowController: ObservableObject {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
+    /// Enregistre le show (avec les réglages du buzzer) dans un fichier .json.
     func saveAs() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "Show Cue Station.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try enc.encode(show).write(to: url, options: .atomic)
+            try encoded(showForExport()).write(to: url, options: .atomic)
             addLog("Show enregistré : \(url.lastPathComponent)")
         } catch {
             addLog("Erreur d'enregistrement : \(error.localizedDescription)")
         }
     }
 
+    /// Exporte un dossier complet (show + réglages buzzer + copie des sons) à copier sur un autre Mac.
+    func exportPack() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Exporter ici"
+        panel.message = "Choisis où créer le dossier d'export (clé USB, Bureau...)"
+        guard panel.runModal() == .OK, let base = panel.url else { return }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH'h'mm"
+        let dir = base.appendingPathComponent("Cue Station - \(f.string(from: Date()))", isDirectory: true)
+        let sons = dir.appendingPathComponent("Sons", isDirectory: true)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: sons, withIntermediateDirectories: true)
+            var s = showForExport()
+            var used: Set<String> = []
+            var missing: [String] = []
+            for i in s.tracks.indices {
+                let src = URL(fileURLWithPath: s.tracks[i].path)
+                var name = src.lastPathComponent
+                var n = 2
+                while used.contains(name.lowercased()) {
+                    name = "\(src.deletingPathExtension().lastPathComponent) \(n).\(src.pathExtension)"
+                    n += 1
+                }
+                guard fm.fileExists(atPath: src.path) else { missing.append(s.tracks[i].name); continue }
+                try fm.copyItem(at: src, to: sons.appendingPathComponent(name))
+                used.insert(name.lowercased())
+                s.tracks[i].path = "Sons/" + name
+            }
+            try encoded(s).write(to: dir.appendingPathComponent("show.json"), options: .atomic)
+            addLog("Export terminé : \(dir.path) (\(used.count) sons)")
+            if !missing.isEmpty { addLog("ATTENTION : sons introuvables, non copiés : " + missing.joined(separator: ", ")) }
+            NSWorkspace.shared.activateFileViewerSelecting([dir])
+        } catch {
+            addLog("Export impossible : \(error.localizedDescription)")
+        }
+    }
+
+    private func showForExport() -> Show {
+        var s = show
+        s.buzzerSettings = buzzer?.settings
+        return s
+    }
+
+    private func encoded(_ s: Show) throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try enc.encode(s)
+    }
+
+    /// Ouvre un show (.json simple, show.json d'un export, ou show.json copié d'un autre Mac).
+    /// Les sons absents sont cherchés à côté du fichier, puis dans un dossier à choisir.
     func openShow() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
+        panel.message = "Choisis le show (show.json du dossier d'export, ou un .json enregistré)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let s = try JSONDecoder().decode(Show.self, from: Data(contentsOf: url))
+            var s = try JSONDecoder().decode(Show.self, from: Data(contentsOf: url))
+            let dir = url.deletingLastPathComponent()
+            let fm = FileManager.default
+            for i in s.tracks.indices {
+                let p = s.tracks[i].path
+                let name = (p as NSString).lastPathComponent
+                let candidates = [p.hasPrefix("/") ? p : dir.appendingPathComponent(p).path,
+                                  dir.appendingPathComponent("Sons").appendingPathComponent(name).path,
+                                  dir.appendingPathComponent(name).path]
+                if let found = candidates.first(where: { fm.fileExists(atPath: $0) }) { s.tracks[i].path = found }
+            }
             stopAll(fade: 0.3)
+            if let b = s.buzzerSettings { buzzer?.apply(b) }
+            s.buzzerSettings = nil
+            if device(for: s) == nil { s.deviceUID = "" }
             show = s
+            refreshDevices()
+            cache = [:]
             addLog("Show ouvert : \(url.lastPathComponent)")
-            let missing = s.tracks.filter { !FileManager.default.fileExists(atPath: $0.path) }
-            if !missing.isEmpty { addLog("ATTENTION : sons introuvables : " + missing.map { $0.name }.joined(separator: ", ")) }
+            if !missingTracks.isEmpty { relinkMissing() } else if sound.running { preloadAll() }
         } catch {
             addLog("Show illisible : \(error.localizedDescription)")
         }
+    }
+
+    var missingTracks: [Track] { show.tracks.filter { !FileManager.default.fileExists(atPath: $0.path) } }
+
+    /// Demande un dossier et y cherche (sous-dossiers compris) les sons introuvables, par nom de fichier.
+    func relinkMissing() {
+        let missing = missingTracks
+        guard !missing.isEmpty else { addLog("Tous les sons sont trouvés"); return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.prompt = "Chercher ici"
+        panel.message = "\(missing.count) son(s) introuvable(s) : choisis le dossier où ils sont (\(missing.prefix(3).map { $0.name }.joined(separator: ", "))...)"
+        guard panel.runModal() == .OK, let root = panel.url else {
+            addLog("ATTENTION : sons introuvables : " + missing.map { $0.name }.joined(separator: ", "))
+            return
+        }
+        var byName: [String: String] = [:]
+        if let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for case let u as URL in en where byName[u.lastPathComponent.lowercased()] == nil {
+                byName[u.lastPathComponent.lowercased()] = u.path
+            }
+        }
+        var found = 0
+        for t in missing {
+            let name = (t.path as NSString).lastPathComponent.lowercased()
+            if let p = byName[name], let i = show.tracks.firstIndex(where: { $0.id == t.id }) {
+                show.tracks[i].path = p
+                found += 1
+            }
+        }
+        let still = missingTracks
+        addLog("Sons retrouvés : \(found)" + (still.isEmpty ? "" : ", toujours introuvables : " + still.map { $0.name }.joined(separator: ", ")))
     }
 
     // MARK: accès et bindings
@@ -330,6 +461,7 @@ final class ShowController: ObservableObject {
         stop(id, fade: 0.1)
         show.tracks.removeAll { $0.id == id }
         peaks[id] = nil
+        cache[id] = nil
     }
 
     func addMarker(_ trackID: UUID, at time: Double) {
@@ -393,44 +525,175 @@ final class ShowController: ObservableObject {
     func refreshDevices() {
         devices = AudioDevices.all()
         refreshMIDI()
-        if show.deviceUID.isEmpty, let d = devices.first(where: { $0.outputChannels > 2 }) ?? devices.first(where: { $0.outputChannels > 0 }) {
+        guard device == nil else { return }
+        if let d = device(for: show) {
+            show.deviceUID = d.uid        // même carte, identifiant différent (autre Mac)
+            show.deviceName = d.name
+        } else if show.deviceUID.isEmpty,
+                  let d = devices.first(where: { $0.outputChannels > 2 }) ?? devices.first(where: { $0.outputChannels > 0 }) {
             show.deviceUID = d.uid
+            show.deviceName = d.name
         }
+    }
+
+    /// La carte du show : par identifiant, sinon par nom (l'identifiant change d'un Mac à l'autre).
+    func device(for s: Show) -> AudioDevice? {
+        devices.first { $0.uid == s.deviceUID }
+            ?? (s.deviceName.isEmpty ? nil : devices.first { $0.name == s.deviceName && $0.outputChannels > 0 })
     }
 
     var device: AudioDevice? { devices.first { $0.uid == show.deviceUID } }
     var channelCount: Int { sound.running ? sound.channels : (device?.outputChannels ?? 2) }
+    var inputCount: Int { sound.running ? sound.inputChannels : (device?.inputChannels ?? 2) }
 
     func start() {
         refreshDevices()
         guard let d = device else { addLog("Diffusion : choisis la carte de sortie"); return }
+        if d.inputChannels > 0 && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            // sans l'accès micro, l'entrée du buzzer resterait muette
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if !granted { self.addLog("Accès micro refusé : le buzzer ne marchera pas (Réglages Système > Confidentialité > Micro)") }
+                    self.start()
+                }
+            }
+            return
+        }
+        let loops = Array(Set(sound.voices.filter { $0.loop && !$0.finished && $0.fadeTarget > 0 }.map { $0.trackID }))
         do {
             try sound.start(device: d)
             sound.update(zones: show.zones)
             running = true
-            addLog(String(format: "Diffusion démarrée : %@, %d sorties, %.0f Hz", d.name, sound.channels, sound.sampleRate))
+            wantRunning = true
+            lastCycles = sound.cycles
+            lastCycleChange = Date()
+            if show.deviceName != d.name { show.deviceName = d.name }
+            if activity == nil {
+                activity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
+                    reason: "Cue Station : diffusion et buzzer")
+            }
+            addLog(String(format: "Audio démarré : %@, %d sorties, %d entrées, %.0f Hz", d.name, sound.channels, sound.inputChannels, sound.sampleRate))
             for z in show.zones where z.left > sound.channels || z.right > sound.channels {
                 addLog("ATTENTION : la zone « \(z.name) » vise une sortie absente (\(sound.channels) sorties)")
             }
+            if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized && d.inputChannels > 0 {
+                addLog("ATTENTION : accès micro non autorisé, l'entrée du buzzer restera muette")
+            }
+            preloadAll()
+            for id in loops + resumeLoops where !playing.contains(id) { play(id) }
+            resumeLoops = []
         } catch {
             running = false
-            addLog("Diffusion : erreur \(error.localizedDescription)")
+            addLog("Audio : erreur \(error.localizedDescription)")
         }
     }
 
     func stopEngine() {
+        wantRunning = false
+        resumeLoops = []
         sound.stop()
         running = false
         ducking = false
-        positions = [:]
-        addLog("Diffusion arrêtée")
+        playing = []
+        meters.positions = [:]
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+        addLog("Audio arrêté (diffusion et buzzer)")
+    }
+
+    /// Redémarre l'audio en relançant les boucles qui tournaient.
+    func restartEngine(_ reason: String) {
+        lastRestart = Date()
+        resumeLoops = Array(Set(sound.voices.filter { $0.loop && !$0.finished && $0.fadeTarget > 0 }.map { $0.trackID }))
+        addLog("Redémarrage audio : \(reason)")
+        sound.stop()
+        running = false
+        start()
+    }
+
+    private func deviceProblem(_ msg: String) {
+        guard wantRunning else { return }
+        addLog("ATTENTION : \(msg)")
+        refreshDevices()
+        if device != nil && sound.running {
+            restartEngine(msg)
+        } else {
+            resumeLoops = Array(Set(sound.voices.filter { $0.loop && !$0.finished && $0.fadeTarget > 0 }.map { $0.trackID }))
+            sound.stop()
+            running = false
+            addLog("En attente de la carte : l'audio repartira tout seul quand elle sera rebranchée")
+        }
+    }
+
+    /// Quand une carte est branchée/débranchée : met à jour la liste et reprend l'audio si besoin.
+    private func watchDeviceList() {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main) { [weak self] _, _ in
+            guard let self = self else { return }
+            self.devices = AudioDevices.all()
+            if self.wantRunning {
+                if self.sound.running && self.devices.first(where: { $0.uid == self.show.deviceUID }) == nil {
+                    self.deviceProblem("la carte a été débranchée")
+                } else if !self.sound.running, self.device != nil {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                        guard self.wantRunning, !self.sound.running else { return }
+                        self.addLog("Carte rebranchée : reprise de l'audio")
+                        self.start()
+                    }
+                }
+            }
+        }
     }
 
     func startAutoplay() {
         if !sound.running { start() }
         let list = show.tracks.filter { $0.autoplay }
         if list.isEmpty { addLog("Aucun son coché « Au démarrage »"); return }
-        for t in list where positions[t.id] == nil { play(t.id) }
+        for t in list where !playing.contains(t.id) { play(t.id) }
+    }
+
+    // MARK: sons en mémoire
+    /// Décode en tâche de fond tous les sons du show au taux de la carte.
+    func preloadAll() {
+        guard sound.running else { return }
+        let rate = sound.sampleRate
+        for t in show.tracks where !preloading.contains(t.id) {
+            if let b = cache[t.id], b.path == t.path, abs(b.sampleRate - rate) < 0.5 { continue }
+            guard FileManager.default.fileExists(atPath: t.path) else { continue }
+            preloading.insert(t.id)
+            let id = t.id, path = t.path, name = t.name
+            decodeQueue.async {
+                let result = Result { try TrackBuffer.decode(path: path, sampleRate: rate) }
+                DispatchQueue.main.async {
+                    self.preloading.remove(id)
+                    switch result {
+                    case .success(let b):
+                        if self.track(id)?.path == path, abs(self.sound.sampleRate - rate) < 0.5 { self.cache[id] = b }
+                        if self.preloading.isEmpty {
+                            let mb = self.cache.values.reduce(0) { $0 + $1.megabytes }
+                            self.addLog(String(format: "Sons chargés en mémoire : %d (%.0f Mo)", self.cache.count, mb))
+                        }
+                    case .failure(let e):
+                        self.addLog("Son illisible : \(name) (\(e.localizedDescription))")
+                    }
+                }
+            }
+        }
+    }
+
+    private func buffer(for t: Track) -> TrackBuffer? {
+        let rate = sound.sampleRate
+        if let b = cache[t.id], b.path == t.path, abs(b.sampleRate - rate) < 0.5 { return b }
+        do {
+            let b = try TrackBuffer.decode(path: t.path, sampleRate: rate)
+            cache[t.id] = b
+            return b
+        } catch {
+            addLog("Lecture impossible : \(t.name) (\(error.localizedDescription))")
+            return nil
+        }
     }
 
     @discardableResult
@@ -439,21 +702,15 @@ final class ShowController: ObservableObject {
         if !sound.running { start() }
         guard sound.running else { return false }
         guard let z = zone(t.zoneID) else { addLog("« \(t.name) » n'a pas de zone"); return false }
+        guard let b = buffer(for: t) else { return false }
         stop(id, fade: 0.03)
-        do {
-            let file = try AVAudioFile(forReading: URL(fileURLWithPath: t.path))
-            let v = Voice(trackID: t.id, trackName: t.name, zone: sound.zoneState(z.id), sampleRate: sound.sampleRate,
-                          loop: t.loop, ducks: ducks, fileFrames: file.length,
-                          fileRate: file.processingFormat.sampleRate, startSeconds: from,
-                          gain: Float(dbToLin(t.gainDb)), markers: markersRT(t))
-            v.startFilling(file: file)
-            sound.add(v)
-            if ducks { applyDuck(true) }
-            return true
-        } catch {
-            addLog("Lecture impossible : \(t.name) (\(error.localizedDescription))")
-            return false
-        }
+        let v = Voice(trackID: t.id, trackName: t.name, zone: sound.zoneState(z.id), buffer: b,
+                      loop: t.loop, ducks: ducks, startSeconds: from,
+                      gain: Float(dbToLin(t.gainDb)), markers: markersRT(t))
+        sound.add(v)
+        playing.insert(t.id)
+        if ducks { applyDuck(true) }
+        return true
     }
 
     func stop(_ id: UUID, fade: Double = 0.3) {
@@ -482,7 +739,7 @@ final class ShowController: ObservableObject {
         ducking = on
     }
 
-    // MARK: rafraîchissement de l'interface
+    // MARK: rafraîchissement de l'interface (10 fois par seconde)
     private func tick() {
         let done = sound.reap()
         if ducking && done.contains(where: { $0.ducks }) && !sound.voices.contains(where: { $0.ducks && $0.fadeTarget > 0 }) {
@@ -490,17 +747,38 @@ final class ShowController: ObservableObject {
         }
         var pos: [UUID: Double] = [:]
         for v in sound.voices where !v.finished && v.fadeTarget > 0 { pos[v.trackID] = v.positionSeconds }
-        if pos != positions { positions = pos }
+        let now = Set(pos.keys)
+        if now != playing { playing = now }
+        if pos != meters.positions { meters.positions = pos }
         var lv: [UUID: Double] = [:]
         for z in show.zones {
-            let s = sound.zoneState(z.id)
-            let p = s.peak
-            s.peak = 0
+            let st = sound.zoneState(z.id)
+            let p = st.peak
+            st.peak = 0
             let db = p > 0 ? 20 * log10(Double(p)) : -120
-            let prev = levels[z.id] ?? -120
-            lv[z.id] = max(db, prev - 3)
+            let prev = meters.levels[z.id] ?? -120
+            lv[z.id] = (max(db, prev - 6) * 2).rounded() / 2
         }
-        if lv != levels { levels = lv }
+        if lv != meters.levels { meters.levels = lv }
+        let bl = sound.running && sound.buzzer.enabled ? (sound.buzzer.level * 2).rounded() / 2 : -120
+        if bl != meters.buzzerLevel { meters.buzzerLevel = bl }
+
+        // chien de garde : si la carte ne fait plus tourner l'audio, on relance
+        if sound.running {
+            let c = sound.cycles
+            if c != lastCycles {
+                lastCycles = c
+                lastCycleChange = Date()
+            } else if Date().timeIntervalSince(lastCycleChange) > 2, Date().timeIntervalSince(lastRestart) > 10 {
+                restartEngine("la carte ne répondait plus")
+            }
+            if sound.overloads != lastOverloads {
+                if sound.overloads - lastOverloads >= 5 || lastOverloads == 0 {
+                    addLog("ATTENTION : surcharge audio (Mac trop chargé), \(sound.overloads) au total")
+                }
+                lastOverloads = sound.overloads
+            }
+        }
     }
 }
 
