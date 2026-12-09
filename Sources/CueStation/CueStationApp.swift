@@ -10,6 +10,7 @@ struct CueStationApp: App {
             ContentView()
                 .environmentObject(show)
                 .environmentObject(buzzer)
+                .environmentObject(show.meters)
                 .frame(minWidth: 1150, minHeight: 760)
                 .onAppear { buzzer.show = show }
         }

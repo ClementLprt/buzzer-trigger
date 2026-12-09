@@ -3,7 +3,6 @@ import SwiftUI
 /// Onglet principal : la grille des cues, le PANIC et le journal.
 struct CuesView: View {
     @EnvironmentObject var s: ShowController
-    @EnvironmentObject var b: BuzzerInput
     @State private var editing = false
     @State private var selection: UUID?
 
@@ -73,7 +72,13 @@ struct StatusBar: View {
 
             Chip(title: "Diffusion", value: s.running ? (s.ducking ? "zones baissées" : "en cours") : "arrêtée",
                  color: s.running ? .green : .gray)
-            Chip(title: "Buzzer", value: buzzerText, color: buzzerColor)
+            if b.locked, let end = b.lockEnd {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    Chip(title: "Buzzer", value: String(format: "verrou %.0f s", max(0, end.timeIntervalSince(ctx.date))), color: .orange)
+                }
+            } else {
+                Chip(title: "Buzzer", value: buzzerText, color: buzzerColor)
+            }
             if let last = s.lastCue, let c = s.cue(last.id) {
                 Chip(title: "Dernier GO", value: "\(c.name) · \(last.date.formatted(date: .omitted, time: .standard))", color: .cue(c.color))
             }
@@ -84,14 +89,14 @@ struct StatusBar: View {
 
     private var buzzerText: String {
         if !b.running { return "pas en écoute" }
-        if b.locked { return String(format: "verrou %.0f s", b.lockRemaining) }
+        if !s.running { return "audio arrêté" }
         let target = s.cue(s.show.buzzerCueID)?.name ?? "aucun cue"
         return (b.armed ? "armé → " : "désarmé → ") + target
     }
 
     private var buzzerColor: Color {
         if !b.running { return .gray }
-        if b.locked { return .orange }
+        if !s.running { return .red }
         return b.armed ? .green : .gray
     }
 }

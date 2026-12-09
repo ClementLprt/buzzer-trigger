@@ -13,7 +13,7 @@ struct EditorView: View {
                     ForEach(s.show.tracks) { t in
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
-                                if s.positions[t.id] != nil { Image(systemName: "speaker.wave.2.fill").foregroundColor(.green) }
+                                if s.playing.contains(t.id) { Image(systemName: "speaker.wave.2.fill").foregroundColor(.green) }
                                 Text(t.name).fontWeight(.semibold)
                             }
                             Text(subtitle(t)).font(.caption).foregroundColor(.secondary)
@@ -84,7 +84,7 @@ struct TrackEditor: View {
             Text(t.path).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
 
             WaveformArea(peaks: s.peaks[trackID] ?? [], duration: max(0.001, t.duration), markers: t.markers,
-                         cursor: $cursor, playhead: s.positions[trackID], zoom: zoom) { id, time in
+                         cursor: $cursor, trackID: trackID, zoom: zoom) { id, time in
                 let b = s.markerBinding(trackID, id)
                 var m = b.wrappedValue
                 m.time = time
@@ -100,17 +100,17 @@ struct TrackEditor: View {
                 Divider().frame(height: 18)
                 Button("Repère au curseur") { s.addMarker(trackID, at: cursor) }
                 Button("Repère à la lecture (⇧⌘M)") {
-                    if let p = s.positions[trackID] { s.addMarker(trackID, at: p) }
+                    if let p = s.meters.positions[trackID] { s.addMarker(trackID, at: p) }
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(s.positions[trackID] == nil)
+                .disabled(!s.playing.contains(trackID))
                 Spacer()
                 Text("Zoom")
                 Slider(value: $zoom, in: 1...40).frame(width: 140)
             }
             HStack {
                 Text("Curseur \(timeString(cursor))").monospacedDigit()
-                if let p = s.positions[trackID] { Text("Lecture \(timeString(p))").monospacedDigit().foregroundColor(.green) }
+                PlayTime(trackID: trackID)
                 Text("Durée \(timeString(t.duration))").monospacedDigit().foregroundColor(.secondary)
             }
 
@@ -139,6 +139,30 @@ struct TrackEditor: View {
             }
         }
         .padding(12)
+    }
+}
+
+/// Temps de lecture (suit les positions sans redessiner l'éditeur).
+struct PlayTime: View {
+    @EnvironmentObject var m: Meters
+    let trackID: UUID
+    var body: some View {
+        if let p = m.positions[trackID] { Text("Lecture \(timeString(p))").monospacedDigit().foregroundColor(.green) }
+    }
+}
+
+/// Tête de lecture verte, seule à bouger pendant la lecture.
+struct Playhead: View {
+    @EnvironmentObject var m: Meters
+    let trackID: UUID
+    let duration: Double
+    let width: CGFloat
+    let height: CGFloat
+    var body: some View {
+        if let p = m.positions[trackID] {
+            Rectangle().fill(Color.green).frame(width: 2, height: height)
+                .offset(x: CGFloat(max(0, min(1, p / duration))) * width - 1)
+        }
     }
 }
 
@@ -175,7 +199,7 @@ struct WaveformArea: View {
     let duration: Double
     let markers: [Marker]
     @Binding var cursor: Double
-    let playhead: Double?
+    let trackID: UUID
     let zoom: Double
     let moveMarker: (UUID, Double) -> Void
 
@@ -193,10 +217,8 @@ struct WaveformArea: View {
                         })
                     Rectangle().fill(Color.blue).frame(width: 2, height: h).offset(x: x(cursor, width) - 1)
                         .allowsHitTesting(false)
-                    if let p = playhead {
-                        Rectangle().fill(Color.green).frame(width: 2, height: h).offset(x: x(p, width) - 1)
-                            .allowsHitTesting(false)
-                    }
+                    Playhead(trackID: trackID, duration: duration, width: width, height: h)
+                        .allowsHitTesting(false)
                     ForEach(markers) { m in
                         VStack(alignment: .leading, spacing: 0) {
                             Text(m.label.isEmpty ? "repère" : m.label)
